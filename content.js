@@ -1,6 +1,13 @@
 // Muse Tab Title — show the current Muse chat title in the browser tab.
 //
-// v0.1.1
+// v0.2.0
+// v0.2.0 fix: closing the chat bar removed the sidebar rows from the DOM,
+// so no title could be determined and the tab fell back to "Muse".
+// Now: (1) titles learned per chat ID are cached (memory + localStorage)
+// and reused for that ID, (2) the main-pane top-bar title is read directly
+// (it stays visible with the chat bar closed), (3) a title already shown
+// for the current chat is never reverted just because detection
+// temporarily fails.
 // Problem: every Muse tab's document.title is "Chat — Rio", so multiple
 // open chats are indistinguishable in the tab bar.
 // Fix: read the current chat's title from the page and assign it to
@@ -34,6 +41,27 @@
   let desiredTitle = null;          // title we want the tab to show
   let lastHref = location.href;
   let lastLogSignature = '';
+  let lastKnownId = null;           // chat ID that `lastKnownTitle` belongs to
+  let lastKnownTitle = '';
+
+  // Per-chat-ID title cache, persisted so a page (re)loaded with the chat
+  // bar already closed still knows its title from an earlier visit.
+  const CACHE_KEY = 'museTabTitle.cache.v1';
+  const titleCache = (() => {
+    try {
+      const raw = localStorage.getItem(CACHE_KEY);
+      const obj = raw ? JSON.parse(raw) : {};
+      return (obj && typeof obj === 'object') ? obj : {};
+    } catch (e) { return {}; }
+  })();
+
+  function cacheLearn(id, title) {
+    if (!id || !title || titleCache[id] === title) return;
+    titleCache[id] = title;
+    const keys = Object.keys(titleCache);
+    if (keys.length > 300) keys.slice(0, keys.length - 300).forEach(k => delete titleCache[k]);
+    try { localStorage.setItem(CACHE_KEY, JSON.stringify(titleCache)); } catch (e) { /* ignore */ }
+  }
 
   function clean(s) {
     return (s || '').replace(/\s+/g, ' ').trim();
@@ -80,6 +108,52 @@
       }
     }
     return '';
+  }
+
+  // Strategy A2: read the main-pane top-bar title directly. With the chat
+  // bar closed there are no sidebar rows, but the top bar still shows the
+  // current chat's title (next to the back / menu icons, seen in Hiroshi's
+  // 2026-12-17 screenshot). Candidates are the deepest visible elements in
+  // the top strip, right of the chat bar (or of the narrow icon sidebar
+  // when the bar is closed), whose text is not a known UI label.
+  const UI_LABELS = new Set([
+    'Muse', 'Rio', 'Chat — Rio', 'Chat - Rio', 'Search', 'Main chat',
+    'Side chats', 'New chat', 'Settings', 'Help', 'Back', 'Menu'
+  ]);
+
+  function titleFromTopBar(cachedTitle) {
+    let panelRight = 0;
+    for (const r of findRows()) {
+      const rect = r.getBoundingClientRect();
+      if (rect.right > panelRight) panelRight = rect.right;
+    }
+    const minLeft = panelRight ? panelRight - 8 : 56;
+    const candidates = [];
+    const els = document.querySelectorAll('div, span, p, h1, h2, button, a');
+    for (const el of els) {
+      if (el.closest('[data-testid="hatch-thread-row"]')) continue;
+      const t = clean(el.textContent);
+      if (!t || t.length < 3 || t.length > 200 || UI_LABELS.has(t)) continue;
+      // deepest element only: skip if a child carries the same text
+      let childSame = false;
+      for (const c of el.children) { if (clean(c.textContent) === t) { childSame = true; break; } }
+      if (childSame) continue;
+      if (el.querySelectorAll('*').length > 4) continue;
+      const rect = el.getBoundingClientRect();
+      if (rect.top < 0 || rect.top > 100 || rect.bottom > 130) continue;
+      if (rect.left < minLeft || rect.width < 30 || rect.height < 10 || rect.height > 70) continue;
+      if (cachedTitle && t === cachedTitle) return t;
+      candidates.push({ el, t, rect });
+    }
+    if (!candidates.length) return '';
+    candidates.sort((a, b) => {
+      const at = ((a.el.className || '').toString().includes('truncate')) ? 0 : 1;
+      const bt = ((b.el.className || '').toString().includes('truncate')) ? 0 : 1;
+      if (at !== bt) return at - bt;
+      if (a.rect.top !== b.rect.top) return a.rect.top - b.rect.top;
+      return a.rect.left - b.rect.left;
+    });
+    return candidates[0].t;
   }
 
   // Strategy B: explicit active marking on a row.
@@ -142,13 +216,25 @@
     if (!id || id === 'new') return '';
     const rows = findRows();
     const titles = rows.map(rowTitle).filter(Boolean);
-    if (!titles.length) return '';
 
-    const fromHeader = titleFromHeader(titles);
-    if (fromHeader) return fromHeader;
+    if (titles.length) {
+      const fromHeader = titleFromHeader(titles);
+      if (fromHeader) return fromHeader;
+    }
 
-    const active = activeRowExplicit(rows) || activeRowByBackground(rows) || activeRowByClassSignature(rows);
-    if (active) return rowTitle(active);
+    // Top-bar title: works with or without the chat bar.
+    const fromTopBar = titleFromTopBar(titleCache[id] || '');
+    if (fromTopBar) return fromTopBar;
+
+    if (rows.length) {
+      const active = activeRowExplicit(rows) || activeRowByBackground(rows) || activeRowByClassSignature(rows);
+      if (active) return rowTitle(active);
+    }
+
+    // Chat bar closed / rows not rendered: fall back to what we learned
+    // for this exact chat ID earlier.
+    if (titleCache[id]) return titleCache[id];
+    if (lastKnownId === id && lastKnownTitle) return lastKnownTitle;
     return '';
   }
 
@@ -171,8 +257,14 @@
 
   function update() {
     if (location.href !== lastHref) lastHref = location.href;
+    const id = chatIdFromUrl();
     let title = '';
     try { title = currentChatTitle(); } catch (e) { title = ''; }
+    if (title && id && id !== 'new') {
+      lastKnownId = id;
+      lastKnownTitle = title;
+      cacheLearn(id, title);
+    }
     desiredTitle = title || null;
     const want = desiredTitle || baseTitle;
     if (document.title !== want) {
@@ -206,5 +298,5 @@
   // Belt and braces: navigation + late renders.
   setInterval(update, 1000);
   update();
-  console.info(TAG, 'installed v0.1.1');
+  console.info(TAG, 'installed v0.2.0');
 })();
